@@ -267,3 +267,10 @@ ludex-dx12/
 - hook the factory obtained through `GetParent`;
 - Agility SDK support (forward to the game's local `D3D12Core.dll`);
 - adaptive cap based on GPU time instead of present time only.
+
+## Issues welcome
+
+So far this was tested on one PC only (RTX 5070 Ti, Windows 11, Persona 3 Reload). If you try
+it on another GPU or another game, open an issue with the `config:` and `stats` lines from
+`ludex-dx12.log` and tell me what happened. Bug reports, compatibility results and ideas are
+all welcome.
