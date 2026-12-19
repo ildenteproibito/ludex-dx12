@@ -270,7 +270,7 @@ ludex-dx12/
 
 ## Issues welcome
 
-So far this was tested on one PC only (RTX 5070 Ti, Windows 11, Persona 3 Reload). If you try
+So far this was tested on one PC only (RTX 5070 Ti, Windows 10, Persona 3 Reload). If you try
 it on another GPU or another game, open an issue with the `config:` and `stats` lines from
 `ludex-dx12.log` and tell me what happened. Bug reports, compatibility results and ideas are
 all welcome.
