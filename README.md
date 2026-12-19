@@ -1,72 +1,75 @@
-# Ludex DX12 Latency Layer (sperimentale)
+# Ludex DX12 Latency Layer (experimental)
 
-Strato di compatibilità e controllo latenza per DirectX 12: un proxy `dxgi.dll` (il layer vero e
-proprio) e un proxy `d3d12.dll` opzionale (solo pass-through), da copiare accanto all'eseguibile
-del gioco. Tutti gli export vengono inoltrati alle DLL di sistema (`System32\dxgi.dll` e
-`System32\d3d12.dll`); il layer aggiunge solo hook mirati al percorso di presentazione (swapchain).
-Il gioco continua a usare il runtime e i driver reali, quindi le interfacce COM, il DRM e il resto
-dell'API restano quelli nativi.
+A compatibility and latency-control layer for DirectX 12: a proxy `dxgi.dll` (the layer itself)
+and an optional proxy `d3d12.dll` (pass-through only), copied next to the game executable.
+Every export is forwarded to the system DLLs (`System32\dxgi.dll` and `System32\d3d12.dll`).
+The layer adds only a few hooks on the presentation path (swapchain). The game keeps using the
+real runtime and drivers, so the COM interfaces, the DRM and the rest of the API stay native.
 
-> Stato: sperimentale. Build e hook sono verificati con un test headless e con **Persona 3 Reload**
-> (vedi sotto). Per Persona 3 Reload serve **solo `dxgi.dll`**: una `d3d12.dll` locale, anche
-> quella originale di Windows, blocca l'avvio DX12 del gioco.
+> Status: experimental. The build and the hooks are verified with a headless test and with
+> **Persona 3 Reload** (see below). For Persona 3 Reload you need **only `dxgi.dll`**: a local
+> `d3d12.dll`, even the original one from Windows, stops the game's DX12 startup.
 
-## Cosa fa
+![Persona 3 Reload running with the layer (school hallway, 4/7 Early Morning)](docs/img/p3r-gameplay-school-4-7.png)
 
-| Modulo | Contenuto |
+The screenshot above comes from the P3R test run on 19 December 2026. Full notes, log and data:
+[`docs/P3R-TEST.md`](docs/P3R-TEST.md).
+
+## What it does
+
+| Module | Content |
 | --- | --- |
-| `dxgi.dll` | **Richiesto.** 19 export su 19 inoltrati. `CreateDXGIFactory`, `CreateDXGIFactory1` e `CreateDXGIFactory2` vengono agganciati: la factory restituita viene agganciata su `CreateSwapChain`, `CreateSwapChainForHwnd` e `CreateSwapChainForComposition`; lo swapchain creato viene agganciato su `Present` e `Present1`. |
-| `d3d12.dll` | **Opzionale.** 18 export su 18 inoltrati 1:1 al runtime di sistema. Non serve al layer: gli hook stanno tutti in `dxgi.dll`. Usalo solo con giochi che accettano una `d3d12.dll` locale. **Non usarlo con Persona 3 Reload**: con qualsiasi `d3d12.dll` accanto a `P3R.exe` il gioco mostra "DX12 is not supported on your system". |
+| `dxgi.dll` | **Required.** 19 of 19 exports forwarded. `CreateDXGIFactory`, `CreateDXGIFactory1` and `CreateDXGIFactory2` are hooked: the returned factory is hooked on `CreateSwapChain`, `CreateSwapChainForHwnd` and `CreateSwapChainForComposition`; the created swapchain is hooked on `Present` and `Present1`. |
+| `d3d12.dll` | **Optional.** 18 of 18 exports forwarded 1:1 to the system runtime. The layer does not need it: all hooks live in `dxgi.dll`. Use it only with games that accept a local `d3d12.dll`. **Do not use it with Persona 3 Reload**: with any `d3d12.dll` next to `P3R.exe` the game shows "DX12 is not supported on your system". |
 
-Dopo l'aggancio, prima di ogni `Present` / `Present1`:
+After the hook, before each `Present` / `Present1`:
 
-1. **Limite frame in volo** (`max_frames_in_flight`): una fence D3D12 dedicata viene creata sul
-   device della coda passata allo swapchain. A ogni frame la fence viene segnalata e si attende che
-   il frame più vecchio oltre il limite sia completato dalla GPU. Con `1` il frame viene finito di
-   renderizzare prima della `Present` (latenza minima); con `2` resta un frame di sovrapposizione
-   CPU/GPU. Dopo `fence_timeout_ms` il layer logga una volta e prosegue senza attendere: il gioco
-   non si blocca.
-2. **Frame limiter** (`fps_cap`): pacing sul tempo di `Present` con timer ad alta risoluzione
-   (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) e spin finale di `spin_us` microsecondi. Serve a
-   rendere più stabili i tempi frame (1% lows). Dopo uno stallo lungo il limiter si riallinea invece
-   di emettere raffiche di frame.
-3. **Override di VSync** (`present_sync_interval`) e **tearing** (`force_tearing`).
-4. **Clamp della frame latency DXGI** (`clamp_swapchain_latency`): se il gioco chiama
-   `SetMaximumFrameLatency(N)` con N > 1, il layer passa 1. Riduce la coda lato CPU.
-5. **Statistiche dei tempi frame** (`stats_interval_s`, `hitch_ms`): ogni N secondi il log
-   riporta `avg`, `sd` (deviazione standard), `p99`, `p99.9`, `max` e il numero di frame oltre
-   la soglia (`hitch>Xms=...`). Con `hitch_ms=0` la soglia è automatica e si basa sul **periodo
-   reale misurato**: 1,5 volte la media esponenziale degli intervalli tra `Present` (es. 25 ms a
-   60 FPS, 12,5 ms a 120 FPS). I frame fuori misura non spostano la media, quindi un picco non
-   nasconde il successivo. Prima di qualsiasi misura la soglia è 25 ms. Con `hitch_ms>0` vale il
-   valore esplicito. Le statistiche funzionano anche con il pacing spento: sono lo strumento per
-   misurare prima/dopo dentro il gioco.
-6. **Cap automatico dal refresh** (`auto_fps_cap`, `auto_fps_cap_margin`): se `fps_cap=0`, alla
-   creazione dello swapchain il layer legge il refresh del monitor collegato e usa
-   `refresh - margin` (default 3). Se il refresh non si legge, il cap automatico resta spento.
-7. **Spin adattivo** (`adaptive_spin`, `spin_max_us`): se una attesa si sveglia in ritardo di
-   oltre 0,3 ms, la parte di spin cresce di 100 us; se i risvegli sono puntuali cala di 25 us
-   fino a `spin_us`. Lo spin cresciuto ha un tetto: `min(spin_max_us, 5% del periodo reale del
-   frame)`, mai sotto `spin_us`. Default `spin_max_us=500`. Così a 120 FPS lo spin non supera
-   ~416 us e a 60 FPS non supera 500 us: il timer dorme il meno possibile senza bruciare CPU
-   quando il frame rate è alto.
-8. **Percentili nel log**: `p99` e `p99.9` sono calcolati da un istogramma da 0,25 ms; danno i
-   "1% lows" in forma di coda dei tempi frame.
-9. **Boost del thread di present** (`boost_present_thread`): al primo Present il thread chiamante
-   passa a `THREAD_PRIORITY_HIGHEST`. Spento di default.
-10. **Cache TLS nel percorso caldo**: la ricerca dell'oggetto agganciato a ogni Present usa una
-    cache per thread, quindi mutex e mappa si toccano solo il primo frame.
+1. **In-flight frame limit** (`max_frames_in_flight`): the layer creates its own D3D12 fence on
+   the device of the queue passed to the swapchain. On every frame it signals the fence and waits
+   until the oldest frame above the limit is done on the GPU. With `1` the frame is fully rendered
+   before `Present` (lowest latency); with `2` one CPU/GPU overlap frame stays. After
+   `fence_timeout_ms` the layer logs once and continues without waiting: the game never blocks.
+2. **Frame limiter** (`fps_cap`): paces the `Present` time with a high-resolution timer
+   (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) and a final busy spin of `spin_us` microseconds.
+   It makes frame times steadier (1% lows). After a long stall the limiter resyncs instead of
+   bursting frames.
+3. **VSync override** (`present_sync_interval`) and **tearing** (`force_tearing`).
+4. **DXGI frame latency clamp** (`clamp_swapchain_latency`): if the game calls
+   `SetMaximumFrameLatency(N)` with N > 1, the layer passes 1. This cuts the CPU-side queue.
+5. **Frame-time statistics** (`stats_interval_s`, `hitch_ms`): every N seconds the log reports
+   `avg`, `sd` (standard deviation), `p99`, `p99.9`, `max` and the number of frames above the
+   threshold (`hitch>Xms=...`). With `hitch_ms=0` the threshold is automatic and uses the
+   **measured real period**: 1.5 times the exponential average of the intervals between
+   `Present` calls (for example 25 ms at 60 FPS, 12.5 ms at 120 FPS). Outlier frames do not move
+   the average, so one spike cannot hide the next one. Before any measurement the threshold is
+   25 ms. With `hitch_ms>0` the explicit value is used. The statistics work with pacing off too:
+   they are the way to measure before/after inside the game.
+6. **Automatic cap from the refresh rate** (`auto_fps_cap`, `auto_fps_cap_margin`): if
+   `fps_cap=0`, at swapchain creation the layer reads the refresh rate of the connected monitor
+   and uses `refresh - margin` (default 3). If the refresh rate cannot be read, the automatic cap
+   stays off.
+7. **Adaptive spin** (`adaptive_spin`, `spin_max_us`): if a wait wakes up more than 0.3 ms late,
+   the spin part grows by 100 us; if the wakes are on time, it drops by 25 us down to `spin_us`.
+   The grown spin has a cap: `min(spin_max_us, 5% of the real frame period)`, never below
+   `spin_us`. Default `spin_max_us=500`. So at 120 FPS the spin stays under ~416 us and at 60 FPS
+   under 500 us: the timer sleeps as much as possible without burning CPU at high frame rates.
+8. **Percentiles in the log**: `p99` and `p99.9` come from a 0.25 ms histogram; they give the
+   "1% lows" as the tail of the frame times.
+9. **Present thread boost** (`boost_present_thread`): on the first Present the calling thread
+   goes to `THREAD_PRIORITY_HIGHEST`. Off by default.
+10. **TLS cache in the hot path**: the hooked-object lookup on every Present uses a per-thread
+    cache, so mutex and map are touched only on the first frame.
 
-### Come sono fatti gli hook
+### How the hooks work
 
-Per ogni oggetto agganciato viene copiata la vtable in memoria privata (256 slot) e si sostituisce
-solo il puntatore a vtable dentro l'oggetto. L'oggetto COM resta lo stesso: `QueryInterface`,
-`AddRef`/`Release` e le interfacce derivate (`IDXGIFactory7`, `IDXGISwapChain4`, ...) non vengono
-toccate. La copia deve includere anche gli slot privati oltre l'interfaccia pubblica: il `Release`
-interno di DXGI chiama uno slot a offset `0x100` (slot 32). Con una copia di soli 32 slot si ottiene
-un crash; con 256 slot no. Gli indici usati sono verificati su Windows SDK 10.0.26100:
+For each hooked object the vtable is copied to private memory (256 slots) and only the vtable
+pointer inside the object is replaced. The COM object stays the same: `QueryInterface`,
+`AddRef`/`Release` and derived interfaces (`IDXGIFactory7`, `IDXGISwapChain4`, ...) are not
+touched. The copy must include the private slots past the public interface: the internal DXGI
+`Release` calls a slot at offset `0x100` (slot 32). A 32-slot copy crashes; 256 slots do not.
+The indices are verified on Windows SDK 10.0.26100:
 
-| Interfaccia | Slot | Metodo |
+| Interface | Slot | Method |
 | --- | --- | --- |
 | `IDXGIFactory` | 10 | `CreateSwapChain` |
 | `IDXGIFactory2` | 15 | `CreateSwapChainForHwnd` |
@@ -75,75 +78,79 @@ un crash; con 256 slot no. Gli indici usati sono verificati su Windows SDK 10.0.
 | `IDXGISwapChain1` | 22 | `Present1` |
 | `IDXGISwapChain2` | 31 | `SetMaximumFrameLatency` |
 
-## Verificato e non verificato
+## Verified and not verified
 
-Verificato su questo PC (RTX 5070 Ti, Windows 11, Windows SDK 10.0.26100) con il test headless
+Verified on this PC (RTX 5070 Ti, Windows 11, Windows SDK 10.0.26100) with the headless test
 `dx12_proxy_smoke`:
 
-- build Release di entrambe le DLL;
-- caricamento dei proxy e presenza degli export;
-- `D3D12CreateDevice` attraverso il proxy `d3d12.dll`;
-- `CreateDXGIFactory2` attraverso il proxy `dxgi.dll` e creazione di uno swapchain nascosto;
-- log con `factory hooked`, `swapchain hooked`, `pacing ready`;
-- 30 intervalli di `Present` con `fps_cap=60`: **498,9 ms** (atteso ~500 ms);
-- `Present1` funzionante attraverso l'hook;
-- riga di statistiche nel log con `fps_cap=60`: tre esecuzioni consecutive hanno dato
+- Release build of both DLLs;
+- proxy loading and export presence;
+- `D3D12CreateDevice` through the `d3d12.dll` proxy;
+- `CreateDXGIFactory2` through the `dxgi.dll` proxy and creation of a hidden swapchain;
+- log with `factory hooked`, `swapchain hooked`, `pacing ready`;
+- 30 `Present` intervals with `fps_cap=60`: **498.9 ms** (about 500 ms expected);
+- `Present1` working through the hook;
+- stats line in the log with `fps_cap=60`: three runs in a row gave
   `avg=16.67ms sd=0.25-0.26ms p99=17.12ms p999=17.12ms max=17.10-17.19ms hitch>25.0ms=0 (0.00%)
-  cap=60.0fps spin=325-525us`. Una esecuzione precedente ha avuto 1 hitch isolato da 26.9 ms
-  (sd=1.73ms): rumore del sistema durante il test, non un errore del limiter;
-- lettura del refresh del monitor alla creazione dello swapchain: il test rileva `display 200.00 Hz`
-  (monitor di questo PC);
-- spin adattivo attivo durante il test (la finestra di spin cresce da 200 us fino a ~325-550 us
-  quando il timer si sveglia in ritardo di ~400-500 us);
-- il clamp `SetMaximumFrameLatency` non è verificabile con lo swapchain nascosto del test:
-  anche il DXGI reale, senza hook, rifiuta la chiamata con `DXGI_ERROR_INVALID_CALL` su quello
-  swapchain. Nel gioco reale la chiamata è valida e viene passata come 1.
+  cap=60.0fps spin=325-525us`. One earlier run had 1 isolated 26.9 ms hitch (sd=1.73ms): system
+  noise during the test, not a limiter error;
+- monitor refresh read at swapchain creation: the test reports `display 200.00 Hz` (monitor on
+  this PC);
+- adaptive spin active during the test (the spin window grows from 200 us to ~325-550 us when
+  the timer wakes ~400-500 us late);
+- `dx12_proxy_smoke_auto` (second test, `hitch_ms=0`, `spin_us=50`, adaptive spin on): log shows
+  `hitch>25.0ms=0 (0.00%) cap=60.0fps spin=450us`;
+- the `SetMaximumFrameLatency` clamp cannot be verified with the hidden test swapchain: even the
+  real DXGI, without hooks, rejects the call with `DXGI_ERROR_INVALID_CALL` on that swapchain.
+  In a real game the call is valid and is passed as 1.
 
-Verificato con **Persona 3 Reload** (Unreal Engine 4.27.2, solo D3D12, Denuvo) su questo PC
-(display 200 Hz), con il solo proxy `dxgi.dll` nella cartella del gioco. Note complete, log e
+Verified with **Persona 3 Reload** (Unreal Engine 4.27.2, D3D12 only, Denuvo) on this PC
+(200 Hz display), with only the `dxgi.dll` proxy in the game folder. Full notes, log and
 screenshot: [`docs/P3R-TEST.md`](docs/P3R-TEST.md).
 
-- il gioco carica la nostra `dxgi.dll` dalla sua cartella; `d3d12.dll` e `D3D12Core.dll` restano
-  quelli di Sistema (`C:\Windows\System32`);
-- log: 6 factory agganciate, swapchain agganciata, `pacing ready`, `display 200.00 Hz`;
-- filmato iniziale e prologo attraversati fino al controllo libero; poi 5 minuti di gioco
-  (dormitorio e scuola, 22.307 frame):
-  - 60 FPS (limite del gioco): `avg=16.66-16.78ms sd=0.30-0.65ms p99=17.1-19.1ms max=19-22ms`;
-  - 120 FPS (scuola): `avg=8.33ms sd=0.23-0.29ms p99=8.6-8.9ms max=10.8-12.0ms`, uno spike 70.8 ms;
-  - picchi del gioco: 482 ms al cambio giorno, 100-118 ms al caricamento della scuola, 34 ms;
-- **`d3d12.dll` locale e P3R**: con il proxy `d3d12.dll` nella cartella del gioco (anche da solo,
-  anche con `enabled=0`) P3R mostra "DX12 is not supported on your system". Lo stesso errore
-  compare con una copia autentica di `C:\Windows\System32\d3d12.dll` nella cartella: non è un
-  difetto del nostro codice, P3R non accetta una `d3d12.dll` locale. Per questo il proxy
-  `d3d12.dll` è opzionale e per P3R si installa con `-DxgiOnly`;
-- Denuvo in P3R accetta la `dxgi.dll` locale (contrariamente al dubbio precedente).
+- the game loads our `dxgi.dll` from its own folder; `d3d12.dll` and `D3D12Core.dll` stay the
+  system ones (`C:\Windows\System32`);
+- log: 6 factories hooked, swapchain hooked, `pacing ready`, `display 200.00 Hz`;
+- opening movie and prologue played to free control; then 5 minutes of play (dorm and school,
+  22,307 frames):
+  - 60 FPS (game limit): `avg=16.66-16.78ms sd=0.30-0.65ms p99=17.1-19.1ms max=19-22ms`;
+  - 120 FPS (school): `avg=8.33ms sd=0.23-0.29ms p99=8.6-8.9ms max=10.8-12.0ms`, one 70.8 ms
+    spike;
+  - game spikes: 482 ms on the day change, 100-118 ms on the school load, 34 ms;
+- **local `d3d12.dll` and P3R**: with the `d3d12.dll` proxy in the game folder (alone too, and
+  with `enabled=0` too) P3R shows "DX12 is not supported on your system". The same error appears
+  with a genuine copy of `C:\Windows\System32\d3d12.dll` in the folder: it is not a bug in our
+  code, P3R does not accept a local `d3d12.dll`. For this reason the `d3d12.dll` proxy is
+  optional and P3R is installed with `-DxgiOnly`;
+- Denuvo in P3R accepts the local `dxgi.dll` (against the earlier doubt).
 
-Non verificato:
+Not verified:
 
-- nessun confronto A/B con `config/ludex-dx12-baseline.ini` in una sessione reale: il test di 5
-  minuti è stato fatto solo con il preset attivo;
-- nessuna misura di latenza o di 1% lows in combattimento o in Tartarus (serve molto più prologo
-  con un profilo nuovo); la riduzione dello stuttering non è misurata e **non è garantita**
-  (vedi la sezione Stuttering);
-- `D3D12GetInterface(CLSID_D3D12DeviceFactory)` su questo runtime restituisce `E_NOINTERFACE`
-  (`0x80004002`) anche nel runtime di sistema: non dipende dal proxy.
+- no A/B run with `config/ludex-dx12-baseline.ini` in a real session: the 5-minute test ran
+  only with the active preset;
+- no latency or 1% low measurement in combat or in Tartarus (a new profile needs much more
+  prologue); the stuttering reduction is not measured and **not guaranteed** (see the
+  Stuttering section);
+- `D3D12GetInterface(CLSID_D3D12DeviceFactory)` returns `E_NOINTERFACE` (`0x80004002`) on this
+  runtime even in the system runtime: it does not depend on the proxy.
 
-Limiti noti:
+Known limits:
 
-- se il gioco ottiene la factory DXGI da `IDXGIDevice::GetAdapter()->GetParent()` invece che da
-  `CreateDXGIFactory*`, lo swapchain non viene agganciato: nessun danno, ma nessun effetto;
-- **giochi che rifiutano una `d3d12.dll` locale** (provato con Persona 3 Reload): installa solo
-  `dxgi.dll` con `-DxgiOnly`. Gli hook non hanno bisogno del proxy `d3d12.dll`;
-- giochi con Agility SDK locale (`D3D12Core.dll` nella cartella del gioco): il proxy carica il
-  runtime di sistema, quindi può esserci un conflitto di versione;
-- anti-cheat o DRM che controllano l'integrità dei moduli caricati: non testato oltre a Denuvo
-  in P3R, che accetta la `dxgi.dll` locale;
-- non usarlo insieme ad altri proxy `dxgi.dll`/`d3d12.dll` (DXVK, SpecialK, wrapper di overlay);
-- solo x64.
+- if the game gets the DXGI factory from `IDXGIDevice::GetAdapter()->GetParent()` instead of
+  `CreateDXGIFactory*`, the swapchain is not hooked: no harm, but no effect either;
+- **games that reject a local `d3d12.dll`** (tested with Persona 3 Reload): install only
+  `dxgi.dll` with `-DxgiOnly`. The hooks do not need the `d3d12.dll` proxy;
+- games with a local Agility SDK (`D3D12Core.dll` in the game folder): the proxy loads the
+  system runtime, so a version conflict is possible;
+- anti-cheat or DRM that check the integrity of loaded modules: not tested beyond Denuvo in
+  P3R, which accepts the local `dxgi.dll`;
+- do not use it together with other `dxgi.dll`/`d3d12.dll` proxies (DXVK, SpecialK, overlay
+  wrappers);
+- x64 only.
 
 ## Build
 
-Requisiti: Visual Studio 2022 Build Tools (C++ e MASM), Windows SDK, CMake 3.20+.
+Requirements: Visual Studio 2022 Build Tools (C++ and MASM), Windows SDK, CMake 3.20+.
 
 ```bash
 cmake -S ludex-dx12 -B ludex-dx12/build -G "Visual Studio 17 2022" -A x64
@@ -153,108 +160,110 @@ ctest --test-dir ludex-dx12/build -C Release --output-on-failure
 
 Output in `ludex-dx12/build/bin/`: `d3d12.dll`, `dxgi.dll`, `ludex-dx12.ini`, `dx12_proxy_smoke.exe`.
 
-## Ottimizzazioni extra rispetto a DX12 standard
+## Extra optimizations over standard DX12
 
-DirectX 12 non offre controlli su niente di questo: il layer li aggiunge sopra API, DXGI e
-scheduler di Windows.
+DirectX 12 offers no control over any of this: the layer adds it above the API, DXGI and the
+Windows scheduler.
 
-| Ottimizzazione | Config | Effetto |
+| Optimization | Config | Effect |
 | --- | --- | --- |
-| Cap automatico dal refresh del monitor | `auto_fps_cap=1`, `auto_fps_cap_margin=3` | frame pacing su misura senza scegliere il numero a mano |
-| Spin adattivo sui risvegli del timer | `adaptive_spin=1`, `spin_max_us=500` | il timer dorme poco e lo spin copre solo il ritardo reale; tetto a 5% del periodo del frame |
-| Limite frame in volo con fence propria | `max_frames_in_flight=1..2` | la CPU non si porta avanti sulla GPU |
-| Clamp della frame latency DXGI | `clamp_swapchain_latency=1` | meno present in coda lato CPU |
-| Percentili p99/p99.9 nel log | `stats_interval_s=10` | 1% lows misurati dentro il gioco |
-| Boost del thread di present | `boost_present_thread=1` | meno prelazione del sistema sul thread che presenta |
-| Cache TLS nel percorso caldo | sempre attiva | un solo lock per thread invece di uno per frame |
+| Automatic cap from the monitor refresh rate | `auto_fps_cap=1`, `auto_fps_cap_margin=3` | frame pacing on its own, no number to pick by hand |
+| Adaptive spin on timer wakes | `adaptive_spin=1`, `spin_max_us=500` | the timer sleeps a lot and the spin covers only the real delay; cap at 5% of the frame period |
+| In-flight frame limit with its own fence | `max_frames_in_flight=1..2` | the CPU does not run ahead of the GPU |
+| DXGI frame latency clamp | `clamp_swapchain_latency=1` | fewer presents queued on the CPU side |
+| p99/p99.9 percentiles in the log | `stats_interval_s=10` | 1% lows measured inside the game |
+| Present thread boost | `boost_present_thread=1` | less system preemption on the presenting thread |
+| TLS cache in the hot path | always on | one lock per thread instead of one per frame |
 
-Il file `config/ludex-dx12.ini` consegnato è il preset "massime ottimizzazioni" (tranne
-`boost_present_thread`, spento perché alza la priorità di un thread di gioco: attivalo se serve).
+The shipped `config/ludex-dx12.ini` is the "maximum optimizations" preset (except
+`boost_present_thread`, off because it raises the priority of a game thread: turn it on if you
+need it).
 
-## Stuttering: cosa può togliere, cosa no, come misurare
+## Stuttering: what it can remove, what it cannot, how to measure
 
-Il layer agisce solo sul momento della `Present`. Può togliere:
+The layer acts only on the `Present` call. It can remove:
 
-- jitter e raffiche di frame causati da present irregolari (frame limiter + riallineamento);
-- stalli causati dalla CPU che si porta avanti di 2-4 frame sulla GPU (limite frame in volo,
-  clamp frame latency);
-- micro-scatti dovuti a troppe present in coda dopo un picco.
+- jitter and frame bursts caused by irregular presents (frame limiter + resync);
+- stalls caused by the CPU running 2-4 frames ahead of the GPU (in-flight limit, frame latency
+  clamp);
+- micro-hitches caused by too many presents queued after a spike.
 
-Non può togliere:
+It cannot remove:
 
-- stalli di **compilazione shader / PSO** (Persona 3 Reload con UE 4.27 li ha quando una scena o
-  un effetto appare per la prima volta);
-- stalli di **caricamento asset o I/O** del disco;
-- stalli della logica di gioco o del DRM/anti-cheat.
+- **shader / PSO compilation** stalls (Persona 3 Reload on UE 4.27 has them when a scene or an
+  effect appears for the first time);
+- **asset loading or disk I/O** stalls;
+- game logic or DRM/anti-cheat stalls.
 
-Per questo nessuno può garantire "-85% stuttering" prima di aver misurato: la percentuale
-possibile dipende da quanta parte degli scatti viene dal present e dalla coda. Il layer però
-misura da solo i frame oltre soglia (`hitch`), quindi il confronto si fa con i suoi log:
+So nobody can promise "-85% stuttering" before measuring: the possible percentage depends on
+how much of the stutter comes from the present and the queue. The layer does measure the frames
+above the threshold (`hitch`) by itself, so the comparison uses its own logs:
 
-1. Baseline: usa `config/ludex-dx12-baseline.ini` (hook attivi, pacing spento, statistiche
-   accese). Copialo nella cartella del gioco come `ludex-dx12.ini`. Gioca la stessa scena per
-   2-3 minuti. Il log contiene una riga `config:` con i valori usati: controlla che ci sia
-   `max_frames_in_flight=0 fps_cap=0`.
-2. Attivo: rimetti `config/ludex-dx12.ini` (preset massime ottimizzazioni). Stessa scena,
-   stessa durata. Per un secondo confronto prova `max_frames_in_flight=1`.
-3. Somma i valori `hitch>...=` delle righe `stats` dei due log. Riduzione % =
-   `(1 - hitch_attivo / hitch_baseline) * 100`. Se resta sopra il 15% degli scatti di partenza,
-   la causa è quasi sempre shader, asset o CPU, non il present: il layer non può agire lì.
+1. Baseline: use `config/ludex-dx12-baseline.ini` (hooks on, pacing off, statistics on). Copy it
+   into the game folder as `ludex-dx12.ini`. Play the same scene for 2-3 minutes. The log has a
+   `config:` line with the values in use: check that it says `max_frames_in_flight=0 fps_cap=0`.
+2. Active: put `config/ludex-dx12.ini` back (maximum optimizations preset). Same scene, same
+   length. For a second comparison try `max_frames_in_flight=1`.
+3. Add up the `hitch>...=` values of the `stats` lines of the two logs. Reduction % =
+   `(1 - hitch_active / hitch_baseline) * 100`. If more than 15% of the starting hitches remain,
+   the cause is almost always shaders, assets or the CPU, not the present: the layer cannot help
+   there.
 
-## Uso con Persona 3 Reload (Steam)
+## Use with Persona 3 Reload (Steam)
 
-`P3R.exe` si trova in `...\Steam\steamapps\common\P3R\Binaries\Win64`.
+`P3R.exe` is in `...\Steam\steamapps\common\P3R\Binaries\Win64`.
 
 ```powershell
-# da PowerShell, nella cartella ludex-dx12
+# from PowerShell, in the ludex-dx12 folder
 .\tools\install.ps1 -GameDir "D:\Games\Persona 3 Reload\P3R\Binaries\Win64" -DxgiOnly
 ```
 
-Con `-DxgiOnly` lo script copia solo `dxgi.dll` e `ludex-dx12.ini` (e rimuove una vecchia copia
-del nostro proxy `d3d12.dll`, se presente). **Non omettere `-DxgiOnly` per P3R**: qualunque
-`d3d12.dll` nella cartella del gioco blocca l'avvio DX12. Senza `-DxgiOnly` lo script copia anche
-il proxy `d3d12.dll`, come per gli altri giochi. Avvia il gioco: il log è in `ludex-dx12.log`
-nella stessa cartella. Per disinstallare, elimina `dxgi.dll`, `d3d12.dll` (se copiata),
-`ludex-dx12.ini` e `ludex-dx12.log`.
+With `-DxgiOnly` the script copies only `dxgi.dll` and `ludex-dx12.ini` (and removes an old copy
+of our `d3d12.dll` proxy, if present). **Do not drop `-DxgiOnly` for P3R**: any `d3d12.dll` in
+the game folder stops DX12 startup. Without `-DxgiOnly` the script also copies the `d3d12.dll`
+proxy, as for other games. Start the game: the log is in `ludex-dx12.log` in the same folder.
+To uninstall, delete `dxgi.dll`, `d3d12.dll` (if copied), `ludex-dx12.ini` and
+`ludex-dx12.log`.
 
-Valori di partenza ragionevoli (poi misura con CapFrameX/PresentMon):
+Reasonable starting values (then measure with CapFrameX/PresentMon):
 
-- `fps_cap`: 162 su 165 Hz, 141 su 144 Hz, 117 su 120 Hz, 177 su 180 Hz, 237 su 240 Hz;
-- `max_frames_in_flight`: 2, poi prova 1 per la latenza minima;
-- `present_sync_interval`: -1 (metti 0 se il gioco ha V-Sync attivo e vuoi isolare l'effetto);
+- `fps_cap`: 162 on 165 Hz, 141 on 144 Hz, 117 on 120 Hz, 177 on 180 Hz, 237 on 240 Hz;
+- `max_frames_in_flight`: 2, then try 1 for the lowest latency;
+- `present_sync_interval`: -1 (set 0 if the game has V-Sync on and you want to isolate the
+  effect);
 - `clamp_swapchain_latency`: 1; `adaptive_spin`: 1; `auto_fps_cap`: 1;
-- `boost_present_thread`: 0 (prova 1 se il PC resta reattivo);
+- `boost_present_thread`: 0 (try 1 if the PC stays responsive);
 - `stats_interval_s`: 10, `hitch_ms`: 0 (auto);
 - `spin_us`: 200.
 
-## Struttura
+## Layout
 
 ```text
 ludex-dx12/
 ├── CMakeLists.txt
 ├── config/
-│   ├── ludex-dx12.ini          preset massime ottimizzazioni (copiato accanto alle DLL)
-│   └── ludex-dx12-baseline.ini baseline per il confronto prima/dopo
+│   ├── ludex-dx12.ini          maximum optimizations preset (copied next to the DLLs)
+│   └── ludex-dx12-baseline.ini baseline for the before/after comparison
 ├── docs/
-│   ├── P3R-TEST.md             note del test con Persona 3 Reload (19/12/2026)
-│   ├── img/                    screenshot del test
-│   └── logs/                   log completo del run P3R
+│   ├── P3R-TEST.md             Persona 3 Reload test notes (19 Dec 2026)
+│   ├── img/                    test screenshot
+│   └── logs/                   full P3R run log
 ├── include/ludex_dx12/         config.h, log.h
 ├── src/
-│   ├── dllmain.cpp, exports.asm, exports.def            proxy d3d12.dll (pass-through)
-│   ├── dxgi_main.cpp, dxgi_exports.asm, dxgi_exports.def proxy dxgi.dll
-│   ├── dxgi_hooks.cpp          hook a factory/swapchain, fence, frame limiter
-│   ├── vtable.cpp/.h           copia privata della vtable per oggetto
-│   ├── config.cpp, log.cpp     ini e log
-├── tests/smoke.cpp             test headless
-└── tools/install.ps1           copia le DLL in una cartella di gioco
+│   ├── dllmain.cpp, exports.asm, exports.def            d3d12.dll proxy (pass-through)
+│   ├── dxgi_main.cpp, dxgi_exports.asm, dxgi_exports.def dxgi.dll proxy
+│   ├── dxgi_hooks.cpp          factory/swapchain hooks, fence, frame limiter
+│   ├── vtable.cpp/.h           private vtable copy per object
+│   ├── config.cpp, log.cpp     ini and log
+├── tests/smoke.cpp             headless test
+└── tools/install.ps1           copies the DLLs into a game folder
 ```
 
-## Prossimi passi
+## Next steps
 
-- misurare in gioco latenza e tempi frame, con e senza il layer (usare le righe `stats`);
-- agganciare `GetFrameLatencyWaitableObject` (slot 33) se il clamp crea problemi alle swapchain
-  waitable usate da alcuni giochi;
-- agganciare la factory ottenuta via `GetParent`;
-- supporto Agility SDK (inoltrare al `D3D12Core.dll` locale del gioco);
-- cap adattivo basato sul tempo GPU invece che solo sul tempo di present.
+- measure latency and frame times in game, with and without the layer (use the `stats` lines);
+- hook `GetFrameLatencyWaitableObject` (slot 33) if the clamp causes problems with waitable
+  swapchains used by some games;
+- hook the factory obtained through `GetParent`;
+- Agility SDK support (forward to the game's local `D3D12Core.dll`);
+- adaptive cap based on GPU time instead of present time only.
