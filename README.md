@@ -80,7 +80,7 @@ The indices are verified on Windows SDK 10.0.26100:
 
 ## Verified and not verified
 
-Verified on this PC (RTX 5070 Ti, Windows 11, Windows SDK 10.0.26100) with the headless test
+Verified on this PC (RTX 5070 Ti, Windows 10, Windows SDK 10.0.26100) with the headless test
 `dx12_proxy_smoke`:
 
 - Release build of both DLLs;
